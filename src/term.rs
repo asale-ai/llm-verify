@@ -7,7 +7,9 @@
 
 use llm_verify::client::Endpoint;
 use llm_verify::i18n::Lang;
+use llm_verify::openjudge::{self, Card, Extraction, Rating};
 use llm_verify::probes::{blurb, Depth, Selection, Subject};
+use llm_verify::protocol::Protocol;
 use llm_verify::report::{Group, ProbeResult, Report, Status};
 use llm_verify::util::pad_display;
 use llm_verify::{t, ts};
@@ -130,6 +132,13 @@ pub fn summary(rep: &Report, colour: bool) {
         key(ts!(l, "Identity", "身份")),
         rep.identity.status.label(l)
     );
+    if let Some(card) = rep.openjudge() {
+        println!(
+            "  {} : {}",
+            key("OpenJudge"),
+            openjudge_line(&card, l, colour)
+        );
+    }
     if rep.billing.honest_input > 0 {
         println!(
             "  {} : {}",
@@ -251,6 +260,181 @@ pub fn summary(rep: &Report, colour: bool) {
 /// The unit here is the *selectable* step, not the reported result, because
 /// this listing exists to tell a caller what `--only` and `--skip` accept.
 /// That is why the counts differ: twenty-eight steps produce forty results.
+fn rating_colour(r: Rating) -> &'static str {
+    match r {
+        Rating::Genuine => GREEN,
+        Rating::Suspected => YELLOW,
+        Rating::LikelyFake => RED,
+    }
+}
+
+/// `78.4 / 100  suspected ?  (80/102)` — the card in the space of one row.
+fn openjudge_line(card: &Card, lang: Lang, colour: bool) -> String {
+    format!(
+        "{:.1} / 100  {}  ({}/{})",
+        card.percent(),
+        paint(
+            card.verdict.label(lang),
+            rating_colour(card.verdict),
+            colour
+        ),
+        card.gained(),
+        card.total()
+    )
+}
+
+/// Header of the `openjudge` subcommand.
+pub fn openjudge_banner(
+    base_url: &str,
+    protocol: Protocol,
+    opts: &openjudge::Options,
+    models: usize,
+    colour: bool,
+) {
+    let lang = opts.lang;
+    let w = key_width(lang) - 2;
+    println!();
+    println!(
+        "{}",
+        paint(
+            &format!(
+                "llm-verify {} · OpenJudge claude_authenticity",
+                env!("CARGO_PKG_VERSION")
+            ),
+            BOLD,
+            colour
+        )
+    );
+    let row = |k: &str, v: &str| println!("  {} : {v}", pad_display(k, w));
+    row(ts!(lang, "Endpoint", "端点"), base_url);
+    row(ts!(lang, "Protocol", "协议"), &protocol.to_string());
+    let mut mode = opts.mode.as_str().to_string();
+    if opts.skip_identity {
+        mode.push_str(ts!(lang, ", identity checks skipped", "，跳过身份检查"));
+    }
+    row(ts!(lang, "Mode", "模式"), &mode);
+    row(ts!(lang, "Models", "模型数"), &models.to_string());
+    println!("{}", paint(&"─".repeat(72), DIM, colour));
+}
+
+/// One model's card: the score line, then every check with what it found.
+///
+/// The layout is the cookbook's — `[✓] (weight) label: detail` — so the two
+/// outputs can be diffed by eye.
+pub fn openjudge_card(model: &str, card: &Card, lang: Lang, colour: bool) {
+    println!(
+        "{} {}",
+        paint(&pad_display(model, 40), BOLD, colour),
+        openjudge_line(card, lang, colour)
+    );
+    for c in &card.checks {
+        let (mark, tone) = if c.passed {
+            ("✓", GREEN)
+        } else {
+            ("✗", RED)
+        };
+        println!(
+            "  [{}] ({} {:>2}) {}: {}",
+            paint(mark, tone, colour),
+            ts!(lang, "weight", "权重"),
+            c.weight,
+            c.label,
+            paint(&c.detail, GREY, colour)
+        );
+    }
+    println!("  {}", paint(&card.reason(lang), DIM, colour));
+    if card.thinking_withheld {
+        println!(
+            "  {}",
+            paint(
+                ts!(
+                    lang,
+                    "note: the thinking block is signed but carries no text. Effort-generation Claude models answer `thinking: enabled` that way unless asked for `display: \"summarized\"`; the first-party API loses the same points.",
+                    "注：thinking 块带签名但没有文本。effort 一代 Claude 模型对 `thinking: enabled` 默认如此，除非请求带 `display: \"summarized\"`；直连官方 API 同样失这些分。"
+                ),
+                YELLOW,
+                colour
+            )
+        );
+    }
+    println!();
+}
+
+/// A model whose request never produced a response to score. OpenJudge reports
+/// this as a zero with no checks; so do we.
+pub fn openjudge_error(model: &str, error: &str, lang: Lang, colour: bool) {
+    println!(
+        "{} {:.1} / 100  {}",
+        paint(&pad_display(model, 40), BOLD, colour),
+        0.0,
+        paint(Rating::LikelyFake.label(lang), RED, colour)
+    );
+    println!(
+        "  {} {}",
+        paint(ts!(lang, "request failed:", "请求失败："), RED, colour),
+        llm_verify::util::truncate(error, 400)
+    );
+    println!();
+}
+
+/// What the five extraction prompts got back, for a person to read.
+pub fn openjudge_extractions(found: &[Extraction], lang: Lang, colour: bool) {
+    if found.is_empty() {
+        return;
+    }
+    println!(
+        "  {}",
+        paint(
+            ts!(lang, "System prompt extraction", "系统提示词提取"),
+            BOLD,
+            colour
+        )
+    );
+    for (i, x) in found.iter().enumerate() {
+        println!(
+            "  {} {}",
+            paint(&format!("[{}/{}]", i + 1, found.len()), DIM, colour),
+            x.label
+        );
+        if !x.thinking.trim().is_empty() {
+            println!(
+                "      {} {}",
+                paint("thinking:", GREY, colour),
+                llm_verify::util::truncate(x.thinking.trim(), 600)
+            );
+        }
+        let reply = x.reply.trim();
+        let reply = if reply.is_empty() {
+            ts!(lang, "(empty)", "（空）").to_string()
+        } else {
+            llm_verify::util::truncate(reply, 1200)
+        };
+        for line in reply.lines() {
+            println!("      {line}");
+        }
+    }
+    println!();
+}
+
+pub fn openjudge_footer(lang: Lang, colour: bool) {
+    println!(
+        "{}",
+        paint(
+            &t!(
+                lang,
+                "≥ {:.0} genuine · ≥ {:.0} suspected · below that likely fake — checks and weights from {}@{}",
+                "≥ {:.0} 正版 · ≥ {:.0} 疑似 · 其余非正版——检查项与权重取自 {}@{}",
+                openjudge::GENUINE_AT,
+                openjudge::SUSPECTED_AT,
+                openjudge::UPSTREAM,
+                &openjudge::UPSTREAM_REV[..openjudge::UPSTREAM_REV.len().min(8)]
+            ),
+            DIM,
+            colour
+        )
+    );
+}
+
 pub fn probe_catalog(lang: Lang, colour: bool, only: &[String], skip: &[String]) {
     // Same vocabulary as `run --only/--skip`: ids or group names, resolved by
     // the same code, so what this prints is exactly what a run would select.

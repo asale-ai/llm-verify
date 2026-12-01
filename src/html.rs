@@ -469,6 +469,7 @@ pub fn render(rep: &Report) -> String {
     key_stats(&mut h, rep);
     group_scores(&mut h, rep);
     identity_panel(&mut h, rep);
+    openjudge_panel(&mut h, rep);
     billing_panel(&mut h, rep);
     perf_panel(&mut h, rep);
     channel_panel(&mut h, rep);
@@ -492,8 +493,11 @@ fn sections(rep: &Report) -> Vec<(&'static str, &'static str)> {
         ("numbers", ts!(l, "Key numbers", "关键指标")),
         ("groups", ts!(l, "Group scores", "分组得分")),
         ("identity", ts!(l, "Identity", "模型身份")),
-        ("billing", ts!(l, "Billing", "计量计费")),
     ];
+    if rep.openjudge().is_some() {
+        v.push(("openjudge", "OpenJudge"));
+    }
+    v.push(("billing", ts!(l, "Billing", "计量计费")));
     if rep.perf.samples > 0 {
         v.push(("perf", ts!(l, "Performance", "性能")));
     }
@@ -1023,6 +1027,98 @@ fn identity_panel(h: &mut String, rep: &Report) {
     let _ = write!(h, "</div></section>");
 }
 
+/// OpenJudge's Claude authenticity card, check by check. Only present when the
+/// run scored one — a model claimed to be Claude, over Anthropic's protocol.
+fn openjudge_panel(h: &mut String, rep: &Report) {
+    use crate::openjudge::{self, Rating};
+    let Some(card) = rep.openjudge() else {
+        return;
+    };
+    let l = rep.lang;
+    sec_open(
+        h,
+        "openjudge",
+        ts!(l, "OpenJudge Claude authenticity", "OpenJudge Claude 真伪评分"),
+        ts!(
+            l,
+            "The nine weighted checks of OpenJudge's claude_authenticity cookbook, from one request with thinking on",
+            "OpenJudge claude_authenticity 的九项加权检查，取自一次开启 thinking 的请求"
+        ),
+    );
+    let tone = match card.verdict {
+        Rating::Genuine => "pass",
+        Rating::Suspected => "warn",
+        Rating::LikelyFake => "fail",
+    };
+    let _ = write!(
+        h,
+        r#"<div class="card" style="margin-bottom:14px"><div class="dl">
+<div class="dl-row"><span class="k">{k1}</span><span class="v">{pct:.1} / 100 &nbsp;<span class="tag {tone}">{verdict}</span></span></div>
+<div class="dl-row"><span class="k">{k2}</span><span class="v">{gained} / {total}</span></div>
+<div class="dl-row"><span class="k">{k3}</span><span class="v">{bands}</span></div></div></div>"#,
+        k1 = esc(ts!(l, "Score", "得分")),
+        pct = card.percent(),
+        verdict = esc(card.verdict.label(l)),
+        k2 = esc(ts!(l, "Weight earned", "已得权重")),
+        gained = card.gained(),
+        total = card.total(),
+        k3 = esc(ts!(l, "Bands", "分档")),
+        bands = esc(&t!(
+            l,
+            "≥ {:.0} genuine · ≥ {:.0} suspected · below that likely fake",
+            "≥ {:.0} 正版 · ≥ {:.0} 疑似 · 其余非正版",
+            openjudge::GENUINE_AT,
+            openjudge::SUSPECTED_AT
+        )),
+    );
+    let _ = write!(
+        h,
+        r#"<div class="tbl-wrap"><table><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>"#,
+        esc(ts!(l, "Result", "结果")),
+        esc(ts!(l, "Check", "检查项")),
+        esc(ts!(l, "Finding", "发现")),
+        esc(ts!(l, "Weight", "权重")),
+    );
+    for c in &card.checks {
+        let (cls, sym, got) = if c.passed {
+            ("pass", "✓", c.weight)
+        } else {
+            ("fail", "✗", 0)
+        };
+        let _ = write!(
+            h,
+            r#"<tr><td class="st"><span class="tag {cls}">{sym}</span></td><td class="plabel">{label}<br><span class="neutral-note">{id}</span></td><td class="psum">{detail}</td><td class="pms">{got} / {w}</td></tr>"#,
+            label = esc(&c.label),
+            id = esc(&c.id),
+            detail = esc(&c.detail),
+            w = c.weight,
+        );
+    }
+    let _ = write!(h, "</tbody></table></div>");
+    if card.thinking_withheld {
+        let _ = write!(
+            h,
+            r#"<div class="note warnbox" style="margin-top:14px">{}</div>"#,
+            esc(ts!(
+                l,
+                "The thinking block is signed but carries no text. Anthropic's effort-generation models answer `thinking: enabled` that way unless the request adds `display: \"summarized\"`, which OpenJudge's request does not — so the first-party API loses the same points, and this alone is not evidence against the endpoint.",
+                "thinking 块带签名但没有文本。Anthropic 的 effort 一代模型对 `thinking: enabled` 默认如此，除非请求带 `display: \"summarized\"`，而 OpenJudge 的请求不带——直连官方 API 同样失这些分，单凭这一点不构成对端点不利的证据。"
+            ))
+        );
+    }
+    let _ = write!(
+        h,
+        r#"<div class="foot-note" style="color:var(--muted);font-size:12px;margin-top:12px">{}</div></section>"#,
+        esc(&t!(
+            l,
+            "Checks and weights ported from {} at {}.",
+            "检查项与权重移植自 {}（{}）。",
+            openjudge::UPSTREAM,
+            &openjudge::UPSTREAM_REV[..openjudge::UPSTREAM_REV.len().min(8)]
+        ))
+    );
+}
+
 fn billing_panel(h: &mut String, rep: &Report) {
     let l = rep.lang;
     let b = &rep.billing;
@@ -1440,6 +1536,9 @@ fn probe_table(h: &mut String, rep: &Report) {
                     for (k, val) in &r.metrics {
                         let s = match val {
                             serde_json::Value::String(s) => s.clone(),
+                            // A nested metric is there for whoever reads the
+                            // JSON; sixty characters of it is not a chip.
+                            serde_json::Value::Object(_) => continue,
                             other => other.to_string(),
                         };
                         if s.is_empty() {
@@ -1862,6 +1961,43 @@ mod tests {
                 assert!(!label.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn the_openjudge_card_gets_a_section_only_when_the_run_scored_one() {
+        use crate::openjudge::{evaluate, Options};
+        let mut rep = sample(Lang::En);
+        let without = render(&rep);
+        assert!(!without.contains(r#"<section id="openjudge""#));
+        assert!(!without.contains(r##"href="#openjudge""##));
+
+        // A signed, empty thinking block and no usage detail: 54.9.
+        let response = serde_json::json!({
+            "id": "msg_01",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "0123456789012345678901234567"},
+                {"type": "text", "text": "I'm Claude Code, a CLI that can read and write files."}
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 8}
+        });
+        let card = evaluate(&response, Protocol::Anthropic, &Options::default());
+        rep.results.push(
+            ProbeResult::new(crate::probes::claude::ID, "OpenJudge", Group::Contract)
+                .fail("OpenJudge 54.9/100")
+                .metric(
+                    crate::probes::claude::CARD_METRIC,
+                    serde_json::to_value(&card).unwrap(),
+                ),
+        );
+        let with = render(&rep);
+        assert!(with.contains(r#"<section id="openjudge""#));
+        assert!(with.contains(r##"href="#openjudge""##));
+        assert!(with.contains("54.9 / 100"));
+        assert!(with.contains("56 / 102"));
+        assert!(with.contains("responseStructure"));
+        assert!(with.contains("0 / 14"));
+        // The card is a table here; it is not also a sixty-character chip.
+        assert!(!with.contains("<code>openjudge="));
     }
 
     #[test]

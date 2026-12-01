@@ -9,8 +9,9 @@ mod term;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use llm_verify::client::Endpoint;
+use llm_verify::client::{Client, Endpoint};
 use llm_verify::i18n;
+use llm_verify::openjudge;
 use llm_verify::probes::{Cancel, Depth, Event, Selection};
 use llm_verify::protocol::Protocol;
 use llm_verify::report::Report;
@@ -44,6 +45,68 @@ enum Command {
     Run(RunArgs),
     /// List the probe suite and exit. Offline: contacts no endpoint and needs no key
     Probes(ProbesArgs),
+    /// Score Claude endpoints with OpenJudge's authenticity card, and nothing else.
+    ///
+    /// One request per model, the nine checks and weights of OpenJudge's
+    /// `claude_authenticity` cookbook, and its flags under their own names — so
+    /// a number from here and a number from there can be laid side by side.
+    /// Exits 0 only when every model scores "genuine" (85 and up).
+    #[command(visible_alias = "claude-authenticity", alias = "authenticity")]
+    Openjudge(OpenjudgeArgs),
+}
+
+#[derive(clap::Args, Clone, Default)]
+struct OpenjudgeArgs {
+    /// Model IDs to score, each with its own request, all at once
+    models: Vec<String>,
+
+    /// Endpoint base URL. The full URL OpenJudge takes
+    /// (…/v1/messages, …/v1/chat/completions) is accepted as well
+    #[arg(long, alias = "endpoint")]
+    base_url: Option<String>,
+
+    /// API key
+    #[arg(long, alias = "api_key")]
+    api_key: Option<String>,
+
+    /// Protocol: anthropic or openai. OpenJudge's default is anthropic, and
+    /// only that one requests thinking — over openai the card tops out at 44/102
+    #[arg(long, alias = "api-type", alias = "api_type")]
+    protocol: Option<String>,
+
+    /// full: all nine checks. quick: leave out the thinking-identity check
+    #[arg(long, default_value = "full")]
+    mode: String,
+
+    /// Leave out the three identity checks, for an endpoint that injects a
+    /// persona of its own (Kiro, a branded assistant, …)
+    #[arg(long, alias = "skip_identity")]
+    skip_identity: bool,
+
+    /// Afterwards, try OpenJudge's five prompts for getting the endpoint to
+    /// recite an injected system prompt. Five more requests per model
+    #[arg(long, alias = "extract_prompt")]
+    extract_prompt: bool,
+
+    /// Print the cards as JSON instead of the table
+    #[arg(long)]
+    json: bool,
+
+    /// Report language: en / zh. Defaults to the system locale, then English
+    #[arg(long)]
+    lang: Option<String>,
+
+    /// Per-request timeout, in seconds. OpenJudge's is 90
+    #[arg(long, default_value_t = openjudge::TIMEOUT_SECS)]
+    timeout: u64,
+
+    /// Read configuration from this .env file
+    #[arg(long, default_value = ".env")]
+    env_file: PathBuf,
+
+    /// Disable coloured output
+    #[arg(long)]
+    no_color: bool,
 }
 
 #[derive(clap::Args, Clone, Default)]
@@ -179,17 +242,24 @@ fn main() -> Result<()> {
             term::probe_catalog(lang, colour, &args.only, &args.skip);
             Ok(())
         }
+        Some(Command::Openjudge(args)) => {
+            let code = runtime()?.block_on(run_openjudge(args))?;
+            std::process::exit(code);
+        }
         None => run_blocking(cli.run),
     }
 }
 
-fn run_blocking(args: RunArgs) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .context("failed to start the async runtime")?;
-    let code = rt.block_on(run(args))?;
+        .context("failed to start the async runtime")
+}
+
+fn run_blocking(args: RunArgs) -> Result<()> {
+    let code = runtime()?.block_on(run(args))?;
     std::process::exit(code);
 }
 
@@ -245,6 +315,182 @@ fn infer_protocol(base_url: &str, model: &str) -> Protocol {
         return Protocol::Anthropic;
     }
     Protocol::OpenAI
+}
+
+/// The base URL our client wants, from either that or the full request URL
+/// OpenJudge's `--endpoint` takes.
+fn base_of(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/');
+    for tail in ["/messages", "/chat/completions"] {
+        if let Some(base) = u.strip_suffix(tail) {
+            return base.to_string();
+        }
+    }
+    u.to_string()
+}
+
+/// What one model's turn at the card came to.
+struct Scored {
+    model: String,
+    outcome: Result<openjudge::Sample>,
+    extractions: Vec<openjudge::Extraction>,
+}
+
+async fn run_openjudge(args: OpenjudgeArgs) -> Result<i32> {
+    let env_pairs = load_env_file(&args.env_file);
+    let lang = i18n::Lang::from_env(args.lang.as_deref());
+    let colour = !args.no_color && std::env::var("NO_COLOR").is_err();
+
+    let given = args.base_url.clone().or_else(|| {
+        pick(
+            &env_pairs,
+            &[
+                "LLM_VERIFY_BASE_URL",
+                "VERIFY_BASE_URL",
+                "ANTHROPIC_BASE_URL",
+            ],
+        )
+    });
+    let given = given.ok_or_else(|| {
+        anyhow!(t!(
+            lang,
+            "missing --base-url (or set LLM_VERIFY_BASE_URL, or put it in .env)",
+            "缺少 --base-url（也可用 LLM_VERIFY_BASE_URL 环境变量或 .env 提供）"
+        ))
+    })?;
+    let api_key = args
+        .api_key
+        .clone()
+        .or_else(|| {
+            pick(
+                &env_pairs,
+                &["LLM_VERIFY_API_KEY", "VERIFY_API_KEY", "ANTHROPIC_API_KEY"],
+            )
+        })
+        .unwrap_or_default();
+    let mut models = args.models.clone();
+    if models.is_empty() {
+        models.extend(pick(&env_pairs, &["LLM_VERIFY_MODEL", "VERIFY_MODEL"]));
+    }
+    if models.is_empty() {
+        return Err(anyhow!(t!(
+            lang,
+            "name at least one model to score (or set LLM_VERIFY_MODEL)",
+            "至少给出一个要评分的模型（也可设置 LLM_VERIFY_MODEL）"
+        )));
+    }
+    let protocol = match args
+        .protocol
+        .clone()
+        .or_else(|| pick(&env_pairs, &["LLM_VERIFY_PROTOCOL", "VERIFY_PROTOCOL"]))
+    {
+        Some(p) => Protocol::parse(&p).ok_or_else(|| {
+            anyhow!(t!(
+                lang,
+                "unrecognised protocol {p}; expected anthropic or openai",
+                "无法识别的协议 {p}，可选：anthropic / openai"
+            ))
+        })?,
+        // OpenJudge's default — unless the URL itself names the other one.
+        None if given.contains("chat/completions") => Protocol::OpenAI,
+        None => Protocol::Anthropic,
+    };
+    let mode = openjudge::Mode::parse(&args.mode).ok_or_else(|| {
+        anyhow!(t!(
+            lang,
+            "unrecognised mode {}; expected full or quick",
+            "无法识别的模式 {}，可选：full / quick",
+            args.mode
+        ))
+    })?;
+    let opts = openjudge::Options {
+        mode,
+        skip_identity: args.skip_identity,
+        lang,
+    };
+    let base_url = base_of(&given);
+    let anthropic_version =
+        pick(&env_pairs, &["ANTHROPIC_VERSION"]).unwrap_or_else(|| "2023-06-01".to_string());
+
+    if !args.json {
+        term::openjudge_banner(&base_url, protocol, &opts, models.len(), colour);
+    }
+
+    let scored = futures_util::future::join_all(models.iter().map(|model| {
+        let endpoint = Endpoint {
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+            protocol,
+            model: model.clone(),
+            anthropic_version: anthropic_version.clone(),
+            timeout: Duration::from_secs(args.timeout),
+            headers: Vec::new(),
+        };
+        let extract = args.extract_prompt;
+        async move {
+            let client = match Client::new(endpoint) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Scored {
+                        model: model.clone(),
+                        outcome: Err(e),
+                        extractions: Vec::new(),
+                    }
+                }
+            };
+            let outcome = openjudge::check(&client, &opts).await;
+            // No point asking an endpoint that would not answer once.
+            let extractions = if extract && outcome.is_ok() {
+                openjudge::extract_system_prompt(&client).await
+            } else {
+                Vec::new()
+            };
+            Scored {
+                model: model.clone(),
+                outcome,
+                extractions,
+            }
+        }
+    }))
+    .await;
+
+    if args.json {
+        let rows: Vec<serde_json::Value> = scored.iter().map(openjudge_json).collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        for s in &scored {
+            match &s.outcome {
+                Ok(sample) => term::openjudge_card(&s.model, &sample.card, lang, colour),
+                Err(e) => term::openjudge_error(&s.model, &format!("{e}"), lang, colour),
+            }
+            term::openjudge_extractions(&s.extractions, lang, colour);
+        }
+        term::openjudge_footer(lang, colour);
+    }
+
+    let all_genuine = scored
+        .iter()
+        .all(|s| matches!(&s.outcome, Ok(x) if x.card.verdict == openjudge::Rating::Genuine));
+    Ok(if all_genuine { 0 } else { 1 })
+}
+
+/// One model's row of `--json`. The card, and what was extracted if that was
+/// asked for; not the response it was scored from, which carries the thinking
+/// signature and is of no use to anyone reading a score.
+fn openjudge_json(s: &Scored) -> serde_json::Value {
+    let mut row = serde_json::json!({ "model": s.model });
+    match &s.outcome {
+        Ok(sample) => {
+            row["score"] = sample.card.percent().into();
+            row["verdict"] = sample.card.verdict.as_str().into();
+            row["card"] = serde_json::to_value(&sample.card).unwrap_or_default();
+        }
+        Err(e) => row["error"] = format!("{e}").into(),
+    }
+    if !s.extractions.is_empty() {
+        row["extractions"] = serde_json::to_value(&s.extractions).unwrap_or_default();
+    }
+    row
 }
 
 async fn run(args: RunArgs) -> Result<i32> {
@@ -533,6 +779,55 @@ mod tests {
         assert_eq!(pick(&pairs, &["EMPTY"]), None);
         assert_eq!(pick(&pairs, &["BAD_LINE"]), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn openjudges_full_request_url_is_accepted_as_a_base() {
+        assert_eq!(
+            base_of("https://relay.example/v1/messages"),
+            "https://relay.example/v1"
+        );
+        assert_eq!(
+            base_of("https://relay.example/api/v1/chat/completions/"),
+            "https://relay.example/api/v1"
+        );
+        assert_eq!(
+            base_of("https://api.anthropic.com"),
+            "https://api.anthropic.com"
+        );
+    }
+
+    #[test]
+    fn the_openjudge_command_takes_the_cookbooks_flags() {
+        let cli = Cli::try_parse_from([
+            "llm-verify",
+            "claude-authenticity",
+            "--endpoint",
+            "https://relay.example/v1/messages",
+            "--api_key",
+            "k",
+            "--api_type",
+            "anthropic",
+            "--mode",
+            "quick",
+            "--skip_identity",
+            "--extract_prompt",
+            "claude-opus-5",
+            "claude-sonnet-5",
+        ])
+        .unwrap_or_else(|e| panic!("{e}"));
+        let Some(Command::Openjudge(a)) = cli.command else {
+            panic!("not parsed as the openjudge command");
+        };
+        assert_eq!(a.models, ["claude-opus-5", "claude-sonnet-5"]);
+        assert_eq!(
+            a.base_url.as_deref(),
+            Some("https://relay.example/v1/messages")
+        );
+        assert_eq!(a.protocol.as_deref(), Some("anthropic"));
+        assert_eq!(a.mode, "quick");
+        assert!(a.skip_identity && a.extract_prompt);
+        assert_eq!(a.timeout, 90);
     }
 
     #[test]

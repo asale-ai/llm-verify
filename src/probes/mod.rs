@@ -3,6 +3,7 @@
 
 pub mod billing;
 pub mod channel;
+pub(crate) mod claude;
 pub mod consistency;
 pub mod contract;
 pub mod identity;
@@ -377,6 +378,7 @@ pub fn registry() -> Vec<ProbeSpec> {
             1,
             one!(contract::response_schema),
         ),
+        spec(claude::ID, Contract, Endpoint, 1, one!(claude::run)),
         spec(
             "model_echo",
             Contract,
@@ -565,6 +567,7 @@ pub fn blurb(id: &str, lang: Lang) -> &'static str {
         "preflight" => ts!(lang, "Can the endpoint be reached at all — every later step is conditional on it", "端点是否可达，其余每一步都以它为前提"),
         "model_catalog" => ts!(lang, "Does the model list actually contain the model being verified", "模型目录里到底有没有待验证的这个模型"),
         "response_schema" => ts!(lang, "Does a normal answer carry every field the protocol requires", "正常响应是否带齐协议要求的字段"),
+        claude::ID => ts!(lang, "OpenJudge's nine-check Claude authenticity card, scored from one request with thinking on", "OpenJudge 的九项 Claude 真伪评分卡：一次开启 thinking 的请求，逐项计分"),
         "model_echo" => ts!(lang, "Does the reply echo back the model that was asked for", "响应回显的 model 字段是不是请求的那个"),
         "missing_version" => ts!(lang, "A request with no version header should be rejected", "缺版本头的请求应当被拒"),
         "missing_auth" => ts!(lang, "A request with no credential should be rejected", "缺鉴权的请求应当被拒"),

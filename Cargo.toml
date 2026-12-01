@@ -1,6 +1,6 @@
 [package]
 name = "llm-verify"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 rust-version = "1.82"
 description = "Black-box authenticity, billing and performance verification for LLM API endpoints"
@@ -28,7 +28,12 @@ required-features = ["cli"]
 # `default-features = false`, which drops clap, the HTML renderer and the
 # terminal writer — none of which a server has any use for.
 default = ["cli"]
-cli = ["html", "dep:clap"]
+# `preserve_order` rides with the binary and not with the library: Cargo unifies
+# features, so asking for it unconditionally would switch every `serde_json::Map`
+# in a host application from sorted to insertion order — its request bodies,
+# its hashes, its cache keys — just because it linked us. The CLI wants it so
+# the OpenJudge card walks a response in wire order, as the Python does.
+cli = ["html", "dep:clap", "serde_json/preserve_order"]
 html = []
 
 [dependencies]

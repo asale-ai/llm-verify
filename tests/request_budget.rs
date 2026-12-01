@@ -265,3 +265,54 @@ async fn the_full_suite_is_several_times_the_cost_of_a_sample() {
         "the sampling configuration is supposed to be the cheap one ({sample} vs {full})"
     );
 }
+
+/// The OpenJudge card is part of a default run, costs exactly one request, and
+/// is only sent where it can be earned.
+#[tokio::test]
+async fn the_openjudge_card_costs_one_request_where_it_applies() {
+    use llm_verify::openjudge::Rating;
+    use llm_verify::report::Status;
+    const ID: &str = "claude_authenticity";
+    assert!(Selection::default().resolve().iter().any(|s| s.id == ID));
+    // Preflight is the other request in each run.
+    for (model, protocol, expected, requests) in [
+        ("claude-opus-4-5", Protocol::Anthropic, Status::Fail, 2),
+        (
+            "anthropic/claude-opus-4-5",
+            Protocol::Anthropic,
+            Status::Fail,
+            2,
+        ),
+        ("gpt-4o", Protocol::Anthropic, Status::Skip, 1),
+        ("claude-opus-4-5", Protocol::OpenAI, Status::Skip, 1),
+    ] {
+        let (base_url, hits) = stub().await;
+        let mut cfg = engine::RunConfig::new(Endpoint {
+            base_url,
+            model: model.into(),
+            protocol,
+            ..Default::default()
+        });
+        cfg.selection.only = vec![ID.into()];
+        let report = engine::run(cfg, &Cancel::new(), &mut |_| {}).await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), requests, "{model}");
+        let row = report.results.iter().find(|r| r.id == ID).unwrap();
+        assert_eq!(row.status, expected, "{model}");
+        if row.status == Status::Skip {
+            assert!(row.metrics.is_empty());
+            assert!(report.openjudge().is_none());
+            continue;
+        }
+        // The stub answers "ok" with no thinking, no signature and a bare
+        // usage block: one check of nine holds, 10 points of 102.
+        let card = report.openjudge().expect("the card is on the report");
+        assert_eq!(card.checks.len(), 9);
+        assert_eq!((card.gained(), card.total()), (10, 102));
+        assert_eq!(card.verdict, Rating::LikelyFake);
+        assert_eq!(row.metrics["openjudge_score"], 9.8);
+        // It is one step with one step's weight: preflight (3) passes, this
+        // (1) fails, and no hard gate reads it.
+        assert_eq!(report.verdict.group_scores["contract"], 75.0);
+        assert!(report.verdict.hard_gate_hits.is_empty());
+    }
+}

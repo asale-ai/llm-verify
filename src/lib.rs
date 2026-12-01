@@ -49,6 +49,7 @@ pub mod i18n;
 
 pub mod client;
 pub mod engine;
+pub mod openjudge;
 pub mod pricing;
 pub mod probes;
 pub mod protocol;

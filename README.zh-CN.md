@@ -65,7 +65,7 @@ llm-verify
 所以也是查 `--only` / `--skip` 可用 id 的地方：
 
 ```bash
-llm-verify probes                              # 全部 28 个步骤、40 项结果
+llm-verify probes                              # 全部 29 个步骤、41 项结果
 llm-verify probes --only identity,consistency  # 只看这两组
 llm-verify probes --lang zh
 ```
@@ -138,6 +138,25 @@ llm-verify probes --lang zh
 
 可以直接当 CI 门禁用。
 
+### OpenJudge 的 Claude 真伪评分
+
+[OpenJudge](https://github.com/agentscope-ai/OpenJudge) 的 `claude_authenticity` cookbook 用一次开启 thinking 的请求给 Claude 端点打百分制分数：九项加权检查，85 分及以上为「正版」，60 分及以上为「疑似」，再低为「可能伪造」。`llm-verify` 内置了它的移植版——同样的请求、同样的检查项、同样的权重——两边的分数可以直接对照。
+
+它出现在两个地方。常规检测里，对宣称为 Claude、且走 Anthropic 协议的模型，会多发这一个请求（步骤 `claude_authenticity`），评分卡在终端摘要里占一行、在 HTML 报告里占一个面板。另外有一个只做这件事的子命令，同时接受 OpenJudge 的参数名和我们自己的：
+
+```bash
+llm-verify openjudge --base-url https://your-endpoint --api-key sk-... claude-opus-5-5 claude-sonnet-5
+llm-verify claude-authenticity --endpoint https://your-endpoint/v1/messages --api_key sk-... --mode quick claude-opus-5-5
+llm-verify openjudge --skip-identity --extract-prompt --json claude-opus-5-5
+```
+
+只有全部模型都判为「正版」时才以 0 退出。`--skip-identity` 跳过三项身份检查，用于端点自己注入了人设的情况；`--extract-prompt` 再花五个请求，尝试让模型复述被注入的系统提示词。
+
+读这个分数时要知道两点：
+
+- **评分卡原样按 OpenJudge 的算法给出**，包括它偏严的地方。Anthropic 的 effort 一代模型对 `thinking: {"type": "enabled"}` 默认只返回带签名、文本为空的 thinking 块，除非请求另带 `display: "summarized"`，而 OpenJudge 的请求不带——所以直连官方 API 同样会丢这 22 分。评分卡会标出这一点（`thinking_withheld`）；在完整检测里，如果只丢了这部分分数，该步骤不会算作端点的问题。
+- **它是一项输入，不是结论。** 评分卡只看一次响应的形状。模型是不是卖的那个、计费是否诚实、链路上有什么，仍由其余探针回答。
+
 ## 报告怎么读
 
 结论分两条**互相独立**的轴：
@@ -177,7 +196,7 @@ clawhub install @asale-ai/llm-verify
 
 ## 能测什么
 
-40 项探针，分七组：
+41 项探针，分七组：
 
 <img src=".repolish/tables/zh-cn/t-9472f3.svg" alt="能测什么" width="880">
 

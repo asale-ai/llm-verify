@@ -73,7 +73,7 @@ contacts nothing and needs no key, so it is also the way to find the ids that
 `--only` and `--skip` accept:
 
 ```bash
-llm-verify probes                              # all 28 steps, 40 results
+llm-verify probes                              # all 29 steps, 41 results
 llm-verify probes --only identity,consistency  # just those groups
 llm-verify probes --lang zh
 ```
@@ -146,6 +146,25 @@ Same model, same verdict, two points apart — and the reports still differ. Ope
 
 Usable as a CI gate as-is.
 
+### OpenJudge's Claude authenticity card
+
+[OpenJudge](https://github.com/agentscope-ai/OpenJudge)'s `claude_authenticity` cookbook scores a Claude endpoint out of 100 from one request with thinking on: nine weighted checks, 85 and up is *genuine*, 60 and up *suspected*, below that *likely fake*. `llm-verify` carries a port of it — the same request, the same checks, the same weights — so a number from here and a number from there can be laid side by side.
+
+It shows up in two places. A normal run against a model claimed to be Claude, over Anthropic's protocol, sends that one request as the `claude_authenticity` step and prints the card as its own line in the summary and its own panel in the HTML report. And there is a command that does only this, under OpenJudge's flag names as well as ours:
+
+```bash
+llm-verify openjudge --base-url https://your-endpoint --api-key sk-... claude-opus-5-5 claude-sonnet-5
+llm-verify claude-authenticity --endpoint https://your-endpoint/v1/messages --api_key sk-... --mode quick claude-opus-5-5
+llm-verify openjudge --skip-identity --extract-prompt --json claude-opus-5-5
+```
+
+It exits 0 only when every model scores *genuine*. `--skip-identity` leaves out the three identity checks for an endpoint that injects a persona of its own; `--extract-prompt` spends five more requests trying to get such a persona recited.
+
+Two things to know when reading the score:
+
+- **The card is reported exactly as OpenJudge computes it**, including where it is harsh. Anthropic's effort-generation models answer `thinking: {"type": "enabled"}` with a signed block and no text unless the request also says `display: "summarized"`, which OpenJudge's does not — so the first-party API itself loses those 22 points. The card says so (`thinking_withheld`), and inside a full run the step is not held against the endpoint when that is the only thing it lost.
+- **It is one input, not the verdict.** The card checks the shape of one response. Whether the model is the one sold, whether the billing is honest and what sits on the path are still answered by the rest of the run.
+
 ## Reading the report
 
 The verdict has two **independent** axes:
@@ -185,7 +204,7 @@ The skill is only the usage guide — the `llm-verify` binary does the work, so 
 
 ## What it checks
 
-40 probes across seven groups:
+41 probes across seven groups:
 
 <img src=".repolish/tables/what-it-checks.svg" alt="What it checks" width="880">
 
@@ -292,6 +311,10 @@ Measured, not estimated — `tests/request_budget.rs` pins these so that adding 
 | everything | `balanced` | 49 |
 
 </details>
+
+One more for a model claimed to be Claude over Anthropic's protocol: the OpenJudge card, a single request. It is in neither `turbo` nor `model_only`.
+
+The card is also there on its own — `llm_verify::openjudge::check(&client, &opts)` sends the request and scores it, `evaluate` scores a response you already hold. The library leaves `serde_json`'s `preserve_order` to its host rather than switching it on for every crate in the build; only the CLI enables it.
 
 ## Limits
 

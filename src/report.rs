@@ -653,6 +653,19 @@ impl Report {
         self.results.iter().filter(|r| r.status == s).count()
     }
 
+    /// The OpenJudge Claude authenticity card, when this run scored one.
+    ///
+    /// `None` when the step did not apply (the model is not claimed to be
+    /// Claude, or the endpoint was not spoken to in Anthropic's protocol), was
+    /// not selected, or could not get an answer to score.
+    pub fn openjudge(&self) -> Option<crate::openjudge::Card> {
+        let r = self
+            .results
+            .iter()
+            .find(|r| r.id == crate::probes::claude::ID)?;
+        serde_json::from_value(r.metrics.get(crate::probes::claude::CARD_METRIC)?.clone()).ok()
+    }
+
     /// Exit code contract: 0 clean, 1 failing score, 2 hard gate tripped.
     pub fn exit_code(&self) -> i32 {
         if !self.verdict.hard_gate_hits.is_empty() {
